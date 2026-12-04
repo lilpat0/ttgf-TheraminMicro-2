@@ -7,6 +7,12 @@ from cocotb.utils import get_sim_time
 
 CLK_PERIOD_NS = 10_000  # 100 kHz
 
+# TinyTapeout input mapping
+ECHO = 1 << 0
+VIBRATO = 1 << 1
+VOICE_MASK = 3 << 2
+TREMOLO = 1 << 4
+
 
 async def wait_clocks(dut, cycles):
     for _ in range(cycles):
@@ -16,37 +22,75 @@ async def wait_clocks(dut, cycles):
 
 async def reset_dut(dut):
     dut.rst_n.value = 0
-    dut.echo_in.value = 0
-    dut.vibrato_enable.value = 0
-    dut.voice_select.value = 0
-    dut.tremolo_enable.value = 0
+    dut.ui_in.value = 0
 
     await Timer(5 * CLK_PERIOD_NS, unit="ns")
     await Timer(CLK_PERIOD_NS // 4, unit="ns")
+
     dut.rst_n.value = 1
+    await Timer(1, unit="ns")
+
+
+def set_echo(dut, enabled):
+    value = int(dut.ui_in.value)
+
+    if enabled:
+        value |= ECHO
+    else:
+        value &= ~ECHO
+
+    dut.ui_in.value = value
+
+
+def set_vibrato(dut, enabled):
+    value = int(dut.ui_in.value)
+
+    if enabled:
+        value |= VIBRATO
+    else:
+        value &= ~VIBRATO
+
+    dut.ui_in.value = value
+
+
+def set_voice(dut, voice):
+    value = int(dut.ui_in.value)
+    value = (value & ~VOICE_MASK) | ((voice & 3) << 2)
+    dut.ui_in.value = value
+
+
+def set_tremolo(dut, enabled):
+    value = int(dut.ui_in.value)
+
+    if enabled:
+        value |= TREMOLO
+    else:
+        value &= ~TREMOLO
+
+    dut.ui_in.value = value
 
 
 async def send_echo_pulse(dut, cycles):
     """Generate an ECHO pulse lasting the requested number of clock cycles."""
-    dut.echo_in.value = 1
+    set_echo(dut, True)
     await wait_clocks(dut, cycles)
 
-    dut.echo_in.value = 0
+    set_echo(dut, False)
 
     # Allow synchronizer and measurement logic to finish.
     await wait_clocks(dut, 5)
 
 
 async def measure_audio_frequency(dut, cycles=10000):
-    """Measure audio output frequency from rising edges."""
+    """Measure AUDIO rising-edge frequency."""
     rising_edges = []
-    previous = int(dut.audio_out.value)
+    previous = (int(dut.uo_out.value) >> 1) & 1
 
     for _ in range(cycles):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
 
-        current = int(dut.audio_out.value)
+        current = (int(dut.uo_out.value) >> 1) & 1
 
         if current and not previous:
             rising_edges.append(get_sim_time(unit="ns"))
@@ -62,12 +106,13 @@ async def measure_audio_frequency(dut, cycles=10000):
     ]
 
     average_period_ns = sum(periods) / len(periods)
+
     return 1e9 / average_period_ns
 
 
 async def measure_waveform(dut, voice, cycles=10000):
-    """Measure the percentage of clock cycles for which AUDIO is high."""
-    dut.voice_select.value = voice
+    """Measure the fraction of clock cycles AUDIO is high."""
+    set_voice(dut, voice)
     await wait_clocks(dut, 10)
 
     high_samples = 0
@@ -76,7 +121,9 @@ async def measure_waveform(dut, voice, cycles=10000):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
 
-        if int(dut.audio_out.value):
+        audio = (int(dut.uo_out.value) >> 1) & 1
+
+        if audio:
             high_samples += 1
 
     return high_samples / cycles
@@ -91,8 +138,8 @@ async def test_reset(dut):
 
     await reset_dut(dut)
 
-    assert int(dut.audio_out.value) == 0
-    assert int(dut.trig_out.value) == 1
+    assert ((int(dut.uo_out.value) >> 1) & 1) == 0
+    assert (int(dut.uo_out.value) & 1) == 1
 
     dut._log.info("PASS: Reset behavior")
 
@@ -106,13 +153,13 @@ async def test_trigger_pulse(dut):
 
     await reset_dut(dut)
 
-    assert int(dut.trig_out.value) == 1
+    assert (int(dut.uo_out.value) & 1) == 1
 
     await wait_clocks(dut, 2)
-    assert int(dut.trig_out.value) == 0
+    assert (int(dut.uo_out.value) & 1) == 0
 
     await wait_clocks(dut, 9998)
-    assert int(dut.trig_out.value) == 1
+    assert (int(dut.uo_out.value) & 1) == 1
 
     dut._log.info("PASS: Trigger pulse timing")
 
@@ -126,11 +173,13 @@ async def test_distance_pitch(dut):
 
     await reset_dut(dut)
 
+    # Short ECHO pulse
     await send_echo_pulse(dut, 64)
     low_frequency = await measure_audio_frequency(dut, 5000)
 
     await reset_dut(dut)
 
+    # Longer ECHO pulse
     await send_echo_pulse(dut, 1024)
     high_frequency = await measure_audio_frequency(dut, 5000)
 
@@ -150,7 +199,7 @@ async def test_distance_pitch(dut):
 
 @cocotb.test()
 async def test_vibrato_enable(dut):
-    """Check that enabling vibrato changes the audio frequency."""
+    """Check that enabling vibrato produces audio."""
     cocotb.start_soon(
         Clock(dut.clk, CLK_PERIOD_NS, unit="ns").start()
     )
@@ -158,10 +207,10 @@ async def test_vibrato_enable(dut):
     await reset_dut(dut)
     await send_echo_pulse(dut, 512)
 
-    dut.vibrato_enable.value = 0
+    set_vibrato(dut, False)
     frequency_off = await measure_audio_frequency(dut, 5000)
 
-    dut.vibrato_enable.value = 1
+    set_vibrato(dut, True)
     frequency_on = await measure_audio_frequency(dut, 25000)
 
     dut._log.info(
@@ -199,7 +248,7 @@ async def test_echo_saturation(dut):
 
 @cocotb.test()
 async def test_all_four_voices(dut):
-    """Check that all four voice selections produce their expected output."""
+    """Check all four voice selections."""
     cocotb.start_soon(
         Clock(dut.clk, CLK_PERIOD_NS, unit="ns").start()
     )
@@ -216,17 +265,15 @@ async def test_all_four_voices(dut):
 
         assert 0.0 <= duty <= 1.0
 
-        # Sci-Fi is intentionally gated, so it can be silent
-        # during part of its modulation cycle.
         if voice != 3:
             assert duty > 0.0
 
-    dut._log.info("PASS: All four voice selections tested")
+    dut._log.info("PASS: All four voices tested")
 
 
 @cocotb.test()
 async def test_voice_waveform_differences(dut):
-    """Check the Classic, Bright, and Hollow waveform duty cycles."""
+    """Compare Classic, Bright, and Hollow waveform duty cycles."""
     cocotb.start_soon(
         Clock(dut.clk, CLK_PERIOD_NS, unit="ns").start()
     )
@@ -242,8 +289,8 @@ async def test_voice_waveform_differences(dut):
     dut._log.info(f"Bright duty:  {bright * 100:.1f}%")
     dut._log.info(f"Hollow duty:  {hollow * 100:.1f}%")
 
-    assert bright < classic, "Bright should have a shorter duty cycle"
-    assert hollow > classic, "Hollow should have a longer duty cycle"
+    assert bright < classic, "Bright should have shorter duty"
+    assert hollow > classic, "Hollow should have longer duty"
 
     dut._log.info("PASS: Voice waveform differences")
 
@@ -258,9 +305,9 @@ async def test_sci_fi_gating(dut):
     await reset_dut(dut)
     await send_echo_pulse(dut, 512)
 
-    dut.voice_select.value = 3
-    dut.vibrato_enable.value = 0
-    dut.tremolo_enable.value = 0
+    set_voice(dut, 3)
+    set_vibrato(dut, False)
+    set_tremolo(dut, False)
 
     high_samples = 0
     low_samples = 0
@@ -270,17 +317,15 @@ async def test_sci_fi_gating(dut):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
 
-        if int(dut.audio_out.value):
+        audio = (int(dut.uo_out.value) >> 1) & 1
+
+        if audio:
             high_samples += 1
         else:
             low_samples += 1
 
-    dut._log.info(
-        f"Sci-Fi high samples: {high_samples}"
-    )
-    dut._log.info(
-        f"Sci-Fi low samples: {low_samples}"
-    )
+    dut._log.info(f"Sci-Fi high samples: {high_samples}")
+    dut._log.info(f"Sci-Fi low samples: {low_samples}")
 
     assert high_samples > 0
     assert low_samples > 0
@@ -298,18 +343,18 @@ async def test_tremolo_enable(dut):
     await reset_dut(dut)
     await send_echo_pulse(dut, 512)
 
-    dut.voice_select.value = 0
-    dut.vibrato_enable.value = 0
-    dut.tremolo_enable.value = 0
+    set_voice(dut, 0)
+    set_vibrato(dut, False)
+    set_tremolo(dut, False)
 
     duty_off = await measure_waveform(dut, 0, 20000)
 
     await reset_dut(dut)
     await send_echo_pulse(dut, 512)
 
-    dut.voice_select.value = 0
-    dut.vibrato_enable.value = 0
-    dut.tremolo_enable.value = 1
+    set_voice(dut, 0)
+    set_vibrato(dut, False)
+    set_tremolo(dut, True)
 
     duty_on = await measure_waveform(dut, 0, 20000)
 
@@ -317,7 +362,7 @@ async def test_tremolo_enable(dut):
         f"Tremolo OFF duty: {duty_off * 100:.1f}%"
     )
     dut._log.info(
-        f"Tremolo ON duty:  {duty_on * 100:.1f}%"
+        f"Tremolo ON duty: {duty_on * 100:.1f}%"
     )
 
     assert duty_off > 0.0
